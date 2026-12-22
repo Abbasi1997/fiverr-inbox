@@ -87,14 +87,17 @@ let gated = false, gateT;
 let gateState = '';
 function gate(state, err) {
   clearTimeout(gateT);
-  if (gated && gateState === state) { gateT = setTimeout(() => hello(false), 6000); return; } // already showing: just poll again
+  if (gated && gateState === state) { if (state === 'pending') gateT = setTimeout(() => hello(false), 6000); return; } // already showing
   gated = true; gateState = state; $('#tabs').hidden = true;
-  render('<div class="gate"><img src="icons/icon-192.png" alt=""><h1>Approve this device</h1>' +
-    (state === 'busy' ? '<p>' + esc(err) + '</p>' :
-      '<p>For your safety every phone or computer is approved once. An email <b>"Approve new device"</b> was just sent to your Gmail. Open it on any device and tap the approve link.</p><p>This screen opens the app by itself once you approve.</p>') +
-    '<button class="btn primary" id="g-check" style="flex:none;padding:0 28px">I approved it</button><p style="font-size:13px">Device: ' + esc(devName()) + '</p></div>', 'fade');
-  $('#g-check').onclick = () => hello(true);
-  gateT = setTimeout(() => hello(false), 6000);
+  const body = state === 'busy' ? '<p>' + esc(err) + '</p>' :
+    state === 'pending' ? '<p>An email <b>"Approve new device"</b> was sent to your Gmail. Open it on any device, tap the link, then tap <b>Approve</b>.</p><p>This screen opens the app by itself once you approve.</p>' :
+    '<p>For your safety each phone or computer is approved once. Tap below and an approval link is emailed to you.</p><p style="font-size:13px">Approved before? Approval belongs to one browser. Open the installed app or Chrome where you approved it, not a link inside Gmail.</p>';
+  const btn = state === 'unknown' ? '<button class="btn primary" id="g-req" style="flex:none;padding:0 28px">Send approval email</button>' :
+    '<button class="btn primary" id="g-check" style="flex:none;padding:0 28px">I approved it</button>';
+  render('<div class="gate"><img src="icons/icon-192.png" alt=""><h1>Approve this device</h1>' + body + btn + '<p style="font-size:13px">Device: ' + esc(devName()) + '</p></div>', 'fade');
+  if ($('#g-req')) $('#g-req').onclick = async () => { $('#g-req').disabled = true; try { await api('request'); } catch (e) { if (e.message !== 'auth') { toast(e.message); $('#g-req').disabled = false; } } };
+  if ($('#g-check')) $('#g-check').onclick = () => hello(true);
+  if (state === 'pending') gateT = setTimeout(() => hello(false), 6000);
 }
 async function hello(manual) {
   try { const j = await api('hello'); const was = gated; gated = false; gateState = ''; clearTimeout(gateT); home = j; store.set('home', j); if (was || !lastRoute) go(); else if (route().name === 'inbox') redrawInbox(); }
