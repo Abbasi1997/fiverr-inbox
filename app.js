@@ -91,7 +91,7 @@ function gate(state, err) {
   gated = true; gateState = state; $('#tabs').hidden = true;
   const body = state === 'busy' ? '<p>' + esc(err) + '</p>' :
     state === 'pending' ? '<p>An email <b>"Approve new device"</b> was sent to your Gmail. Open it on any device, tap the link, then tap <b>Approve</b>.</p><p>This screen opens the app by itself once you approve.</p>' :
-    '<p>For your safety each phone or computer is approved once. Tap below and an approval link is emailed to you.</p><p style="font-size:13px">Approved before? Approval belongs to one browser. Open the installed app or Chrome where you approved it, not a link inside Gmail.</p>';
+    '<p>For your safety each phone or computer is approved once. Tap below and an approval link is emailed to you.</p><p style="font-size:13px">Approved before? Clearing Chrome\'s history, cookies or this app\'s data also clears the approval. Just approve it once more.</p>';
   const btn = state === 'unknown' ? '<button class="btn primary" id="g-req" style="flex:none;padding:0 28px">Send approval email</button>' :
     '<button class="btn primary" id="g-check" style="flex:none;padding:0 28px">I approved it</button>';
   render('<div class="gate"><img src="icons/icon-192.png" alt=""><h1>Approve this device</h1>' + body + btn + '<p style="font-size:13px">Device: ' + esc(devName()) + '</p></div>', 'fade');
