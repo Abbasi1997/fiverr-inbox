@@ -29,8 +29,11 @@ function devName() {
 }
 async function api(op, data = {}) {
   // text/plain keeps it a "simple" request: Apps Script cannot answer CORS preflights
-  const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ dev: devId(), name: devName(), op, ...data }) });
-  const j = await r.json();
+  let j;
+  try {
+    const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ dev: devId(), name: devName(), op, ...data }) });
+    j = await r.json();
+  } catch { throw new Error(navigator.onLine ? 'No answer from your inbox. Try again in a minute.' : 'You are offline'); }
   if (j.auth && j.auth !== 'ok') { gate(j.auth, j.error); throw new Error('auth'); }
   if (!j.ok) throw new Error(j.error || 'Something went wrong');
   return j;
@@ -100,17 +103,24 @@ function gate(state, err) {
   if (state === 'pending') gateT = setTimeout(() => hello(false), 6000);
 }
 async function hello(manual) {
-  try { const j = await api('hello'); const was = gated; gated = false; gateState = ''; clearTimeout(gateT); home = j; store.set('home', j); if (was || !lastRoute) go(); else if (route().name === 'inbox') redrawInbox(); }
+  try { const j = await api('hello'); const was = gated; gated = false; gateState = ''; clearTimeout(gateT); setHome(j); if (was || !lastRoute) go(); else if (route().name === 'inbox') redrawInbox(); }
   catch (e) { if (e.message !== 'auth') { if (manual) toast(e.message); gateT = setTimeout(() => hello(false), 8000); } else if (manual) toast('Not approved yet'); }
 }
 
 // ---------- inbox ----------
+let homeErr = '', homeAt = store.get('homeAt', 0);
+// never "All good" from old data: only a fresh answer from the backend may say that
+function healthNow(h) {
+  if (homeErr || Date.now() - homeAt > 5 * 60e3) return { old: !homeErr, ok: false, text: (homeErr || 'Updating') + (homeAt ? ' · saved copy from ' + new Date(homeAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '') };
+  return { ok: h.ok, text: h.text + (h.last && h.last !== 'never' ? ' · last run ' + (ago(h.last) === 'now' ? 'just now' : ago(h.last) + ' ago') : '') };
+}
+const setHome = j => { home = j; homeErr = ''; homeAt = Date.now(); store.set('home', j); store.set('homeAt', homeAt); };
 let home = store.get('home', null), lane = 'all', stage = '', q = '';
 function inboxHtml() {
-  const L = home ? home.list : null, s = home ? home.stats : null, h = home ? home.health : null;
+  const L = home ? home.list : null, s = home ? home.stats : null, h = home ? healthNow(home.health) : null;
   const count = k => L ? L.filter(c => k === 'all' || c.lane === k).length : 0;
   let html = '<div class="top"><div class="row"><div class="grow"><h1>Inbox</h1>' +
-    (h ? '<span class="health' + (h.ok ? '' : ' bad') + '"><i></i>' + esc(h.text) + (h.last && h.last !== 'never' ? ' · last run ' + esc(ago(h.last)) + ' ago' : '') + '</span>' : '') +
+    (h ? '<span class="health' + (h.ok ? '' : h.old ? ' old' : ' bad') + '"><i></i>' + esc(h.text) + '</span>' : '') +
     '</div><button class="icon-btn" id="refresh" aria-label="Refresh">' + ICON.refresh + '</button></div></div>';
   html += '<div class="stats">' + (s ? [
     [s.drafts, 'drafts to approve'], [s.quoted, 'quotes waiting'], ['$' + (s.month_usd || 0), 'quoted this month'], [s.reply_mins == null ? '–' : s.reply_mins < 60 ? s.reply_mins + 'm' : Math.round(s.reply_mins / 60) + 'h', 'median approve time']
@@ -139,7 +149,7 @@ function rowHtml(c, i) {
   const last = c.last, waitMs = c.lane !== 'waiting' && c.buyer_at ? Date.now() - toMs(c.buyer_at) : 0;
   const tags = [];
   if (c.ring) tags.push('<span class="tag red">' + esc(RING[c.ring] || c.ring) + '</span>');
-  if (c.lane === 'reply') tags.push('<span class="tag green">Draft ready</span>');
+  if (c.lane === 'reply') tags.push(c.status === 'not sent' ? '<span class="tag red">Not sent</span>' : c.status === 'unconfirmed' ? '<span class="tag red">Check if sent</span>' : '<span class="tag green">Draft ready</span>');
   if (c.lane === 'summary') tags.push('<span class="tag blue">Summary</span>');
   if (c.stage) tags.push('<span class="tag">' + esc(c.stage) + '</span>');
   if (c.price) tags.push('<span class="tag amber">$' + esc(c.price) + '</span>');
@@ -163,21 +173,24 @@ function redrawInbox() { const y = scrollY, f = document.activeElement && docume
 let busyHome = false;
 async function refreshHome(manual) {
   if (busyHome) return; busyHome = true; const b = $('#refresh'); if (b) b.classList.add('spin');
-  try { home = await api('home'); store.set('home', home); if (route().name === 'inbox') redrawInbox(); badge(); if (manual) buzz(); }
-  catch (e) { if (e.message !== 'auth' && manual) toast(navigator.onLine ? e.message : 'You are offline'); }
+  try { setHome(await api('home')); if (route().name === 'inbox') redrawInbox(); badge(); if (manual) buzz(); }
+  catch (e) { if (e.message !== 'auth') { homeErr = navigator.onLine ? 'Could not update' : 'You are offline'; if (route().name === 'inbox') redrawInbox(); if (manual) toast(e.message); } }
   finally { busyHome = false; const b2 = $('#refresh'); if (b2) b2.classList.remove('spin'); }
 }
 function badge() { const n = home ? home.list.filter(c => c.lane === 'reply' || c.lane === 'ring').length : 0, b = $('#badge'); b.hidden = !n; b.textContent = n; }
 
 // ---------- client ----------
 let cur = null, edits = {};
+const newest = L => L.reduce((a, x) => !a || String(x.created) > String(a.created) ? x : a, null);
+// a reply after Send: what happened to it
+const AFTER = { approved: 'Sending… not confirmed yet', 'not sent': 'Not sent', unconfirmed: 'Not confirmed: check the chat on Fiverr' };
 function clientHtml(b, d) {
-  const c = d ? d.client : { buyer: b }, drafts = d ? d.drafts : [], pend = drafts.find(x => x.status === 'pending');
+  const c = d ? d.client : { buyer: b }, drafts = d ? d.drafts : [], pend = drafts.find(x => x.status === 'pending'), top = pend ? null : newest(drafts);
   let h = '<div class="top" style="padding:0"><div class="bar"><a class="icon-btn" href="#/" aria-label="Back">' + ICON.back + '</a>' +
     '<div class="title"><b>' + esc(b) + '</b><small>' + esc([c.stage, c.site, c.price ? '$' + c.price : ''].filter(Boolean).join(' · ') || 'Loading…') + '</small></div>' +
     '<a class="icon-btn" href="https://www.fiverr.com/inbox/' + encodeURIComponent(b) + '" target="_blank" rel="noopener" aria-label="Open on Fiverr">' + ICON.ext + '</a></div></div>';
   if (!d) return h + '<div class="conv">' + [60, 75, 50].map((w, i) => '<div class="sk" style="height:56px;width:' + w + '%;margin:10px 0 0 ' + (i % 2 ? 'auto' : '0') + ';border-radius:18px"></div>').join('') + '</div>';
-  const ring = drafts.find(x => x.ring && (x.status === 'pending' || x.status === 'info'));
+  const ring = drafts.find(x => x.ring && (x.status === 'pending' || (x.status === 'info' && c.needs_you && x === top)));
   if (ring) h += '<div class="banner red">' + ICON.bell + '<div><b>' + esc(RING[ring.ring] || ring.ring) + '</b>This chat rang your phone. Please look at it first.</div></div>';
   if (c.summary) h += '<div class="info"><div class="k">Where it stands</div>' + esc(c.summary) + '</div>';
   h += '<div class="conv">';
@@ -189,6 +202,9 @@ function clientHtml(b, d) {
   if (!(d.messages || []).length) h += '<div class="day">No messages saved yet: open the chat on Fiverr for the full history.</div>';
   if (pend) h += '<div class="bub draft' + (rewriting[pend.id] ? ' busy' : '') + '" id="draft"><div class="lbl">' + ICON.spark + (rewriting[pend.id] ? 'Claude is rewriting…' : 'Draft · not sent yet') +
     (pend.price ? '<span class="tag amber" style="margin-left:auto">$' + esc(pend.price) + '</span>' : '') + '</div>' + esc(edits[pend.id] ?? pend.text) + (edits[pend.id] != null ? '<time>edited</time>' : '') + '</div>';
+  const after = top && AFTER[top.status];
+  if (after) h += '<div class="bub draft' + (top.status === 'approved' ? ' busy' : '') + '" role="status"><div class="lbl">' + ICON.send + after + '</div>' + esc(top.final_text || top.text) + '</div>' +
+    (top.status === 'approved' ? '' : '<div class="banner red" style="margin:10px 0 0">' + ICON.bell + '<div><b>' + (top.status === 'not sent' ? 'This reply did not go out' : 'This reply may not have gone out') + '</b>Open the chat on Fiverr first. If your reply is not there, tap "Use this text again".</div></div>');
   h += '</div>';
   const notes = drafts.find(x => x.notes);
   if (notes) h += '<details class="more note"' + (pend ? ' open' : '') + '><summary>Claude\'s private notes</summary><div class="in">' + esc(notes.notes) + '</div></details>';
@@ -199,8 +215,8 @@ function clientHtml(b, d) {
   if (past.length) h += '<details class="more"><summary>Earlier drafts (' + past.length + ')</summary><div class="in">' + past.map(x => '<div class="qt"><span>' + esc(String(x.final_text || x.text).slice(0, 160)) + '…</span><span class="tag">' + esc(x.status) + '</span></div>').join('') + '</div></details>';
   // bottom bar
   if (pend) h += '<div class="actions"><button class="btn danger" id="a-discard" aria-label="Discard">Discard</button><button class="btn ghost" id="a-edit">' + ICON.edit + 'Edit</button><button class="btn primary" id="a-send">' + ICON.send + 'Send</button></div>';
-  else h += '<div class="actions"><a class="btn ghost" style="flex:1" href="https://www.fiverr.com/inbox/' + encodeURIComponent(b) + '" target="_blank" rel="noopener">' + ICON.ext + 'Open on Fiverr</a>' +
-    (c.needs_you ? '<button class="btn primary" id="a-done">' + ICON.check + 'Mark handled</button>' : '') + '</div>';
+  else h += '<div class="actions" style="flex-wrap:wrap">' + (after && top.status !== 'approved' ? '<button class="btn primary" style="flex:1 0 100%" id="a-again">Use this text again</button>' : '') + '<a class="btn ghost" style="flex:1" href="https://www.fiverr.com/inbox/' + encodeURIComponent(b) + '" target="_blank" rel="noopener">' + ICON.ext + 'Open on Fiverr</a>' +
+    (c.needs_you && !(top && top.status === 'approved') ? '<button class="btn ' + (after ? 'ghost' : 'primary') + '" id="a-done">' + ICON.check + 'Mark handled</button>' : '') + '</div>';
   return h;
 }
 function showClient(b, dir) {
@@ -231,6 +247,7 @@ function bindClient() {
     s.querySelector('[data-x]').onclick = closeSheet;
     s.querySelector('#s-discard').onclick = async () => { closeSheet(); try { await api('discard', { id: p.id }); toast('Draft discarded'); buzz(); await loadClient(cur.buyer); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
   }));
+  on('#a-again', async () => { try { await api('reopen', { id: newest(cur.d.drafts).id }); await loadClient(cur.buyer); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } });
   on('#a-done', async () => { try { await api('done', { buyer: cur.buyer }); toast('Marked handled'); buzz(); refreshHome(); location.hash = '#/'; } catch (e) { if (e.message !== 'auth') toast(e.message); } });
 }
 
@@ -283,10 +300,30 @@ function confirmSend(p) {
     const go = s.querySelector('#s-go');
     go.onclick = async () => {
       go.disabled = true; go.innerHTML = 'Sending…';
-      try { await api('send', { id: p.id, text }); closeSheet(); delete edits[p.id]; doneAnim(); toast('Sending now. You get an email if it could not be sent.'); refreshHome(); setTimeout(() => { location.hash = '#/'; }, 900); }
-      catch (e) { go.disabled = false; go.innerHTML = ICON.send + 'Send now'; if (e.message !== 'auth') toast(e.message); }
+      const buyer = cur.buyer;
+      try { await api('send', { id: p.id, text }); closeSheet(); delete edits[p.id]; toast('Sending. The tick shows when Fiverr has it.'); refreshHome(); await loadClient(buyer); watchSend(buyer, p.id); }
+      catch (e) {
+        if (e.message === 'auth') return;
+        edits[p.id] = text; const j = await loadClient(buyer), d = j && j.data.drafts.find(x => x.id === p.id); refreshHome();
+        if (d && d.status !== 'pending') { closeSheet(); toast(AFTER[d.status] || e.message); if (d.status === 'approved') watchSend(buyer, p.id); return; }
+        go.disabled = false; go.innerHTML = ICON.send + 'Send now';
+        const w = s.querySelector('.warn') || go.parentNode.insertAdjacentElement('beforebegin', Object.assign(document.createElement('div'), { className: 'warn' })); w.setAttribute('role', 'alert'); w.textContent = e.message;
+      }
     };
   });
+}
+
+// follows a reply until the backend knows: only "sent" gets the big tick
+function watchSend(buyer, id) {
+  const t0 = Date.now();
+  const look = async () => {
+    let d; try { d = (await api('client', { buyer })).data.drafts.find(x => x.id === id); } catch (e) { if (e.message === 'auth') return; }
+    if (!d || d.status === 'approved') { if (Date.now() - t0 < 6 * 60e3) setTimeout(look, 6000); return; }
+    if (d.status === 'sent') { doneAnim(); toast('Sent to ' + buyer); } else toast(buyer + ': ' + (AFTER[d.status] || d.status));
+    if (cur && cur.buyer === buyer && route().name === 'client') loadClient(buyer);
+    refreshHome();
+  };
+  setTimeout(look, 6000);
 }
 
 // ---------- prices ----------
@@ -321,9 +358,11 @@ async function showPrices() {
 
 // ---------- settings ----------
 async function showSettings() {
+  let fresh = false; // a saved copy never says "All good"
   const draw = h => {
     render('<div class="top"><h1>Settings</h1></div>' +
-      '<div class="card"><h3>Responder health' + (h ? '<span class="tag ' + (h.byStatus && (h.byStatus.failed || h.byStatus['fire failed']) ? 'red' : 'green') + '">' + (h.byStatus && (h.byStatus.failed || h.byStatus['fire failed']) ? 'Needs a look' : 'All good') + '</span>' : '') + '</h3>' +
+      '<div class="card"><h3>Responder health' + (h ? '<span class="tag ' + (!fresh ? '' : h.problems.length ? 'red' : 'green') + '">' + (!fresh ? 'Saved copy' : h.problems.length ? 'Needs a look' : 'All good') + '</span>' : '') + '</h3>' +
+      (h && fresh && h.problems.length ? '<div class="warn">' + esc(h.problems.join(' · ')) + '</div>' : '') +
       (h ? '<div class="line"><div class="grow">Runs in the last 24 h<small>' + esc(Object.entries(h.byStatus || {}).map(([k, v]) => v + ' ' + k).join(', ') || 'none') + '</small></div><b>' + h.runs24h + '</b></div>' +
         '<div class="line"><div class="grow">Last good run</div><span>' + esc(h.lastDone) + '</span></div>' +
         '<div class="line"><div class="grow">Drafts waiting</div><b>' + h.pendingDrafts + '</b></div>' +
@@ -335,7 +374,7 @@ async function showSettings() {
         '<small>' + (d.status === 'ok' ? 'Approved · last used ' + esc(d.seen || d.at) : 'Waiting for approval') + '</small></div>' + (d.id === devId() ? '' : '<button class="btn danger" style="min-height:38px;padding:0 12px" data-rm="' + esc(d.id) + '">Remove</button>') + '</div>').join('') +
         '<p style="color:var(--mute);font-size:13px;margin:10px 0 0">A new device asks once; the approve link arrives in your Gmail.</p></div>' : '') +
       '<div class="card"><h3>This device</h3><div class="line"><div class="grow">Theme<small>Follows your phone\'s light or dark mode</small></div></div>' +
-      '<div class="line"><div class="grow">App version<small>v3 · 22 Dec 2026</small></div></div><button class="btn danger wide" id="signout" style="margin-top:8px">Sign out this device</button></div>', 'fade');
+      '<div class="line"><div class="grow">App version<small>v3.1 · 23 Dec 2026</small></div></div><button class="btn danger wide" id="signout" style="margin-top:8px">Sign out this device</button></div>', 'fade');
     if (!h) return;
     const saveQuick = async list => { try { await api('quick', { list }); h.quick = list; draw(h); toast('Saved'); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
     document.querySelectorAll('[data-qrm]').forEach(b => b.onclick = () => saveQuick(h.quick.filter((_, i) => i !== +b.dataset.qrm)));
@@ -347,7 +386,7 @@ async function showSettings() {
     });
   };
   const qrLine = (t, i) => '<div class="line"><div class="grow">' + esc(t) + '</div><button class="icon-btn" data-qrm="' + i + '" aria-label="Remove">✕</button></div>';
-  const load = async () => { try { const j = await api('health'); store.set('health', j.health); if (route().name === 'settings') draw(j.health); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
+  const load = async () => { try { const j = await api('health'); store.set('health', j.health); fresh = true; if (route().name === 'settings') draw(j.health); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
   draw(store.get('health', null)); load();
 }
 

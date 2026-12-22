@@ -23,7 +23,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 
 /* ---------- screens and motion ---------- */
 .view { padding: calc(var(--safe-t)) 0 calc(88px + var(--safe-b)); max-width: 640px; margin: 0 auto; }
-.view.full { padding-bottom: calc(96px + var(--safe-b)); }
+.view.full { padding-bottom: calc(96px + var(--safe-b)); } .view.full:has(#a-again) { padding-bottom: calc(150px + var(--safe-b)); }
 .in-fwd { animation: inFwd .28s var(--ease); } .in-back { animation: inBack .28s var(--ease); } .in-fade { animation: fade .2s ease; }
 @keyframes inFwd { from { opacity: 0; transform: translateX(28px); } }
 @keyframes inBack { from { opacity: 0; transform: translateX(-28px); } }
@@ -45,7 +45,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .spin svg { animation: spin .8s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }
 .health { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; color: var(--mute); }
 .health i { width: 8px; height: 8px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
-.health.bad i { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+.health.bad i { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); } .health.old i { background: var(--mute); }
 
 /* ---------- stats ---------- */
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding: 4px 16px 12px; }
