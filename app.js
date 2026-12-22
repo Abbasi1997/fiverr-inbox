@@ -30,10 +30,11 @@ function devName() {
 async function api(op, data = {}) {
   // text/plain keeps it a "simple" request: Apps Script cannot answer CORS preflights
   let j;
+  const limit = op === 'send' || op === 'rewrite' ? 45e3 : 20e3; // these two also start Claude
   try {
-    const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ dev: devId(), name: devName(), op, ...data }) });
+    const r = await fetch(API, { method: 'POST', signal: AbortSignal.timeout(limit), headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ dev: devId(), name: devName(), op, ...data }) });
     j = await r.json();
-  } catch { throw new Error(navigator.onLine ? 'No answer from your inbox. Try again in a minute.' : 'You are offline'); }
+  } catch (e) { throw new Error(e.name === 'TimeoutError' ? 'No answer from your inbox in ' + limit / 1000 + ' seconds. Try again.' : navigator.onLine ? 'No answer from your inbox. Try again in a minute.' : 'You are offline'); }
   if (j.auth && j.auth !== 'ok') { gate(j.auth, j.error); throw new Error('auth'); }
   if (!j.ok) throw new Error(j.error || 'Something went wrong');
   return j;
@@ -47,11 +48,13 @@ function render(html, dir) {
   const v = $('#view'); v.className = 'view' + (dir ? ' in-' + dir : '') + (route().name === 'client' ? ' full' : '');
   v.innerHTML = html; void v.offsetWidth;
 }
+let shutT, watcher = null;
 function sheet(html, onOpen) {
-  const w = $('#sheet'), b = $('#sheet-body'); b.className = 'sheet'; b.innerHTML = '<div class="grab"></div>' + html; w.hidden = false;
+  if (window.CloseWatcher && !watcher) { watcher = new CloseWatcher(); watcher.onclose = () => { watcher = null; closeSheet(); }; } // Android Back (Esc on a PC) closes the sheet, not the chat
+  const w = $('#sheet'), b = $('#sheet-body'); clearTimeout(shutT); b.className = 'sheet'; b.innerHTML = '<div class="grab"></div>' + html; w.hidden = false;
   w.querySelector('[data-close]').onclick = closeSheet; if (onOpen) onOpen(b);
 }
-function closeSheet() { const w = $('#sheet'), b = $('#sheet-body'); if (w.hidden) return; b.classList.add('closing'); setTimeout(() => { w.hidden = true; }, 200); }
+function closeSheet() { const w = $('#sheet'), b = $('#sheet-body'); if (w.hidden) return; if (watcher) { watcher.destroy(); watcher = null; } b.classList.add('closing'); clearTimeout(shutT); shutT = setTimeout(() => { w.hidden = true; b.innerHTML = ''; if (cur) drawClient(cur.buyer); }, 200); }
 function doneAnim() { const d = document.createElement('div'); d.className = 'done-anim'; d.innerHTML = '<div>' + ICON.check + '</div>'; document.body.appendChild(d); buzz([12, 40, 20]); setTimeout(() => d.remove(), 1100); }
 const toMs = s => { if (!s) return 0; const t = Date.parse(String(s).replace(' ', 'T') + ':00+05:00'); return isNaN(t) ? 0 : t; };
 function ago(s) {
@@ -180,7 +183,8 @@ async function refreshHome(manual) {
 function badge() { const n = home ? home.list.filter(c => c.lane === 'reply' || c.lane === 'ring').length : 0, b = $('#badge'); b.hidden = !n; b.textContent = n; }
 
 // ---------- client ----------
-let cur = null, edits = {};
+let cur = null, edits = store.get('edits', {}); // his unsent typing by draft id; kept on the phone until it is sent or discarded
+function setEdit(id, t) { if (t == null) delete edits[id]; else edits[id] = t; store.set('edits', edits); }
 const newest = L => L.reduce((a, x) => !a || String(x.created) > String(a.created) ? x : a, null);
 // a reply after Send: what happened to it
 const AFTER = { approved: 'Sending… not confirmed yet', 'not sent': 'Not sent', unconfirmed: 'Not confirmed: check the chat on Fiverr' };
@@ -208,6 +212,7 @@ function clientHtml(b, d) {
   h += '</div>';
   const notes = drafts.find(x => x.notes);
   if (notes) h += '<details class="more note"' + (pend ? ' open' : '') + '><summary>Claude\'s private notes</summary><div class="in">' + esc(notes.notes) + '</div></details>';
+  drafts.filter(x => x.status === 'superseded' && edits[x.id]).forEach(x => { h += '<details class="more" open><summary>Your unsent text (a newer draft replaced it)</summary><div class="in">' + esc(edits[x.id]) + '</div></details>'; });
   const sums = drafts.filter(x => x.kind === 'summary');
   if (sums.length) h += '<details class="more" open><summary>Order chat summary</summary><div class="in">' + sums.map(x => '<div class="k" style="color:var(--mute);font-size:12.5px">' + esc(x.created) + '</div>' + esc(x.text)).join('\n\n') + '</div></details>';
   if ((d.quotes || []).length) h += '<details class="more"><summary>Prices quoted (' + d.quotes.length + ')</summary><div class="in">' + d.quotes.map(x => '<div class="qt"><span>' + esc(x.service || 'Quote') + '<br><small style="color:var(--mute)">' + esc(x.scope || '') + ' · ' + esc(x.at) + '</small></span><b>$' + esc(x.price) + '</b></div>').join('') + '</div></details>';
@@ -225,14 +230,19 @@ function showClient(b, dir) {
   render(clientHtml(b, cur.d), dir); bindClient(); focusChat();
   loadClient(b);
 }
-async function loadClient(b) {
+// the only way to redraw a chat: never over another screen, never under an open sheet (closing the sheet redraws)
+function drawClient(b, first) {
+  const r = route(); if (gated || r.name !== 'client' || r.buyer !== b || !cur || cur.buyer !== b || !$('#sheet').hidden) return;
+  const y = scrollY; render(clientHtml(b, cur.d)); bindClient(); first ? focusChat() : scrollTo(0, y);
+}
+async function loadClient(b, quiet) {
   try {
     const j = await api('client', { buyer: b }); store.set('c:' + b, j);
-    if (!cur || cur.buyer !== b) return;
-    const first = !cur.d; cur.d = j.data; cur.quick = j.quick || [];
-    const y = scrollY; render(clientHtml(b, cur.d)); bindClient(); first ? focusChat() : scrollTo(0, y);
+    // typing is done with once the draft is sent or discarded, or the backend already has the same text
+    j.data.drafts.forEach(x => { if (x.id in edits && (['sent', 'discarded'].includes(x.status) || (x.status === 'pending' && edits[x.id].trim() === x.text.trim()))) setEdit(x.id); });
+    if (cur && cur.buyer === b) { const first = !cur.d; cur.d = j.data; cur.quick = j.quick || []; drawClient(b, first); }
     return j;
-  } catch (e) { if (e.message !== 'auth') toast(e.message); }
+  } catch (e) { if (e.message !== 'auth' && !quiet) toast(e.message); }
 }
 // open on the buyer's newest message, so it is read before the draft under it
 function focusChat() { const b = document.querySelectorAll('.bub.buyer'), el = b[b.length - 1]; scrollTo(0, el ? Math.max(0, el.getBoundingClientRect().top + scrollY - 76) : document.body.scrollHeight); }
@@ -245,10 +255,10 @@ function bindClient() {
   on('#draft', () => editSheet(p));
   on('#a-discard', () => sheet('<h2>Discard this draft?</h2><p class="sub">Nothing is sent to ' + esc(cur.buyer) + '. You can still reply on Fiverr yourself.</p><div class="row2"><button class="btn ghost" style="flex:1" data-x>Keep it</button><button class="btn danger" style="flex:1" id="s-discard">Discard</button></div>', s => {
     s.querySelector('[data-x]').onclick = closeSheet;
-    s.querySelector('#s-discard').onclick = async () => { closeSheet(); try { await api('discard', { id: p.id }); toast('Draft discarded'); buzz(); await loadClient(cur.buyer); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
+    s.querySelector('#s-discard').onclick = async () => { const b = cur.buyer; closeSheet(); try { await api('discard', { id: p.id }); setEdit(p.id); toast('Draft discarded'); buzz(); await loadClient(b); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
   }));
-  on('#a-again', async () => { try { await api('reopen', { id: newest(cur.d.drafts).id }); await loadClient(cur.buyer); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } });
-  on('#a-done', async () => { try { await api('done', { buyer: cur.buyer }); toast('Marked handled'); buzz(); refreshHome(); location.hash = '#/'; } catch (e) { if (e.message !== 'auth') toast(e.message); } });
+  on('#a-again', async () => { const b = cur.buyer; try { await api('reopen', { id: newest(cur.d.drafts).id }); await loadClient(b); refreshHome(); } catch (e) { if (e.message !== 'auth') toast(e.message); } });
+  on('#a-done', async () => { const b = cur.buyer; try { await api('done', { buyer: b }); toast('Marked handled'); buzz(); refreshHome(); if (route().buyer === b) location.hash = '#/'; } catch (e) { if (e.message !== 'auth') toast(e.message); } });
 }
 
 // ---------- edit + quick replies + rewrite ----------
@@ -256,36 +266,39 @@ const STYLES = [['shorter', 'Shorter'], ['friendlier', 'Friendlier'], ['add pric
 let rewriting = {};
 function editSheet(p) {
   if (!p) return; if (rewriting[p.id]) return toast('Claude is still rewriting this draft');
-  sheet('<h2>Edit reply</h2><p class="sub">To ' + esc(cur.buyer) + ' · only sent when you tap Send</p><textarea id="ed">' + esc(edits[p.id] ?? p.text) + '</textarea>' +
+  sheet('<h2 style="display:flex;align-items:center;justify-content:space-between;min-height:38px">Edit reply<button class="chip" id="e-orig" hidden>Undo my changes</button></h2><p class="sub">To ' + esc(cur.buyer) + ' · only sent when you tap Send</p><textarea id="ed" aria-label="Your reply">' + esc(edits[p.id] ?? p.text) + '</textarea>' +
     (cur.quick.length ? '<div class="mini">Quick replies (tap to insert)</div><div class="chips" style="padding:0 0 4px;flex-wrap:wrap">' + cur.quick.map((t, i) => '<button class="chip" data-q="' + i + '">' + esc(t.length > 38 ? t.slice(0, 36) + '…' : t) + '</button>').join('') + '</div>' : '') +
     '<div class="mini">Ask Claude to rewrite</div><div class="chips" style="padding:0 0 4px;flex-wrap:wrap">' + STYLES.map(([k, t]) => '<button class="chip" data-st="' + k + '">' + ICON.spark.replace('<svg', '<svg style="width:14px;height:14px;vertical-align:-2px;margin-right:4px"') + t + '</button>').join('') + '</div>' +
     '<div class="row2"><button class="btn ghost" style="flex:1" id="e-save">Save</button><button class="btn primary" id="e-send">' + ICON.send + 'Review & send</button></div>', s => {
-    const ta = s.querySelector('#ed');
+    const ta = s.querySelector('#ed'), orig = s.querySelector('#e-orig');
+    // saved on every key press: an outside tap, Back or Android closing the app loses nothing
+    const keep = () => { const same = ta.value.trim() === String(p.text).trim(); setEdit(p.id, same ? null : ta.value); orig.hidden = same; };
+    orig.hidden = edits[p.id] == null; ta.oninput = keep; orig.onclick = () => { ta.value = p.text; keep(); };
     s.querySelectorAll('[data-q]').forEach(b => b.onclick = () => {
       const t = cur.quick[b.dataset.q], st = ta.selectionStart ?? ta.value.length;
       const sig = ta.value.search(/\n+Kind Regards,/i), at = st === ta.value.length && sig > 0 ? sig : st;
-      ta.value = ta.value.slice(0, at) + (at && ta.value[at - 1] !== '\n' ? '\n' : '') + t + ta.value.slice(at); buzz(); ta.focus();
+      ta.value = ta.value.slice(0, at) + (at && ta.value[at - 1] !== '\n' ? '\n' : '') + t + ta.value.slice(at); keep(); buzz(); ta.focus();
     });
     s.querySelectorAll('[data-st]').forEach(b => b.onclick = () => rewrite(p, b.dataset.st));
-    const keep = () => { if (ta.value.trim() !== String(p.text).trim()) edits[p.id] = ta.value; else delete edits[p.id]; };
-    s.querySelector('#e-save').onclick = () => { keep(); closeSheet(); render(clientHtml(cur.buyer, cur.d)); bindClient(); };
-    s.querySelector('#e-send').onclick = () => { keep(); confirmSend(p); };
+    s.querySelector('#e-save').onclick = closeSheet;
+    s.querySelector('#e-send').onclick = () => confirmSend(p);
   });
 }
 async function rewrite(p, style) {
-  closeSheet(); delete edits[p.id];
-  try {
-    const before = p.text; await api('rewrite', { id: p.id, style }); rewriting[p.id] = 1; toast('Claude is rewriting it: about a minute'); buzz();
-    render(clientHtml(cur.buyer, cur.d)); bindClient();
-    const buyer = cur.buyer, t0 = Date.now();
-    const poll = async () => {
-      const j = await loadClient(buyer), d = j && j.data.drafts.find(x => x.id === p.id);
-      if (d && (d.text !== before || d.status !== 'pending')) { delete rewriting[p.id]; if (cur && cur.buyer === buyer) { render(clientHtml(buyer, cur.d)); bindClient(); } toast('New version ready'); buzz([10, 30, 10]); return; }
-      if (Date.now() - t0 > 4 * 60e3) { delete rewriting[p.id]; toast('Rewrite did not come back. Check Settings → health.'); if (cur && cur.buyer === buyer) { render(clientHtml(buyer, cur.d)); bindClient(); } return; }
-      setTimeout(poll, 8000);
-    };
-    setTimeout(poll, 15000);
-  } catch (e) { if (e.message !== 'auth') toast(e.message); }
+  const buyer = cur.buyer, text = (edits[p.id] || '').trim() || undefined;
+  closeSheet(); rewriting[p.id] = 1; toast('Claude is rewriting it: about a minute'); buzz();
+  const stop = t => { delete rewriting[p.id]; drawClient(buyer); toast(t); };
+  try { await api('rewrite', { id: p.id, style, text }); }
+  catch (e) { delete rewriting[p.id]; if (e.message !== 'auth') { await loadClient(buyer, true); stop(e.message); } return; }
+  if (text) { p.text = text; setEdit(p.id); } // the backend holds his version now, and Claude works from it
+  const t0 = Date.now();
+  const poll = async () => {
+    const j = await loadClient(buyer, true), d = j && j.data.drafts.find(x => x.id === p.id);
+    if (d && (d.notes !== String(p.notes) || d.status !== 'pending')) { stop(d.status === 'pending' ? 'New version ready for ' + buyer : buyer + ': this draft is no longer waiting'); buzz([10, 30, 10]); }
+    else if (Date.now() - t0 > 4 * 60e3) stop('The rewrite for ' + buyer + ' did not come back. Check Settings → health.');
+    else setTimeout(poll, 8000);
+  };
+  setTimeout(poll, 15000);
 }
 
 // ---------- send ----------
@@ -297,19 +310,27 @@ function confirmSend(p) {
     '<div class="preview">' + esc(text) + '</div>' + (bad ? '<div class="warn">Remove the email address or phone number first (Fiverr rule).</div>' : '') +
     '<div class="row2"><button class="btn ghost" style="flex:1" data-x>Back</button><button class="btn primary" id="s-go"' + (bad ? ' disabled' : '') + '>' + ICON.send + 'Send now</button></div>', s => {
     s.querySelector('[data-x]').onclick = closeSheet;
-    const go = s.querySelector('#s-go');
-    go.onclick = async () => {
-      go.disabled = true; go.innerHTML = 'Sending…';
-      const buyer = cur.buyer;
-      try { await api('send', { id: p.id, text }); closeSheet(); delete edits[p.id]; toast('Sending. The tick shows when Fiverr has it.'); refreshHome(); await loadClient(buyer); watchSend(buyer, p.id); }
-      catch (e) {
-        if (e.message === 'auth') return;
-        edits[p.id] = text; const j = await loadClient(buyer), d = j && j.data.drafts.find(x => x.id === p.id); refreshHome();
-        if (d && d.status !== 'pending') { closeSheet(); toast(AFTER[d.status] || e.message); if (d.status === 'approved') watchSend(buyer, p.id); return; }
-        go.disabled = false; go.innerHTML = ICON.send + 'Send now';
-        const w = s.querySelector('.warn') || go.parentNode.insertAdjacentElement('beforebegin', Object.assign(document.createElement('div'), { className: 'warn' })); w.setAttribute('role', 'alert'); w.textContent = e.message;
-      }
+    const go = s.querySelector('#s-go'), buyer = cur.buyer, open = () => go.isConnected && !$('#sheet').hidden && !$('#sheet-body').classList.contains('closing');
+    const label = (t, f) => { go.disabled = !f; go.innerHTML = t; go.onclick = f; };
+    const warn = t => {
+      if (!open()) return toast(buyer + ': ' + t);
+      const w = s.querySelector('.warn') || go.parentNode.insertAdjacentElement('beforebegin', Object.assign(document.createElement('div'), { className: 'warn' })); w.setAttribute('role', 'alert'); w.textContent = t;
     };
+    // no clear yes: ask the backend what really happened before offering Send again
+    const check = async why => {
+      label('Checking…');
+      const j = await loadClient(buyer, true), d = j && j.data.drafts.find(x => x.id === p.id); refreshHome();
+      if (!j) { warn('No answer, so your reply may already be on its way. Check again before you send it twice.'); return label('Check again', () => check(why)); }
+      if (d && d.status !== 'pending') { if (open()) closeSheet(); toast(buyer + ': ' + (AFTER[d.status] || d.status)); if (d.status === 'approved') watchSend(buyer, p.id); return; }
+      warn(/^Not sent/.test(why) ? why : 'Not sent. ' + why); label(ICON.send + 'Send now', send);
+    };
+    const send = async () => {
+      label('Sending…');
+      try { await api('send', { id: p.id, text }); }
+      catch (e) { if (e.message !== 'auth') { setEdit(p.id, text); await check(e.message); } return; }
+      if (open()) closeSheet(); setEdit(p.id); toast('Sending. The tick shows when Fiverr has it.'); refreshHome(); await loadClient(buyer); watchSend(buyer, p.id);
+    };
+    go.onclick = send;
   });
 }
 
@@ -319,9 +340,8 @@ function watchSend(buyer, id) {
   const look = async () => {
     let d; try { d = (await api('client', { buyer })).data.drafts.find(x => x.id === id); } catch (e) { if (e.message === 'auth') return; }
     if (!d || d.status === 'approved') { if (Date.now() - t0 < 6 * 60e3) setTimeout(look, 6000); return; }
-    if (d.status === 'sent') { doneAnim(); toast('Sent to ' + buyer); } else toast(buyer + ': ' + (AFTER[d.status] || d.status));
-    if (cur && cur.buyer === buyer && route().name === 'client') loadClient(buyer);
-    refreshHome();
+    if (d.status === 'sent') { if ($('#sheet').hidden) doneAnim(); toast('Sent to ' + buyer); } else toast(buyer + ': ' + (AFTER[d.status] || d.status));
+    loadClient(buyer, true); refreshHome();
   };
   setTimeout(look, 6000);
 }
@@ -374,7 +394,7 @@ async function showSettings() {
         '<small>' + (d.status === 'ok' ? 'Approved · last used ' + esc(d.seen || d.at) : 'Waiting for approval') + '</small></div>' + (d.id === devId() ? '' : '<button class="btn danger" style="min-height:38px;padding:0 12px" data-rm="' + esc(d.id) + '">Remove</button>') + '</div>').join('') +
         '<p style="color:var(--mute);font-size:13px;margin:10px 0 0">A new device asks once; the approve link arrives in your Gmail.</p></div>' : '') +
       '<div class="card"><h3>This device</h3><div class="line"><div class="grow">Theme<small>Follows your phone\'s light or dark mode</small></div></div>' +
-      '<div class="line"><div class="grow">App version<small>v3.1 · 23 Dec 2026</small></div></div><button class="btn danger wide" id="signout" style="margin-top:8px">Sign out this device</button></div>', 'fade');
+      '<div class="line"><div class="grow">App version<small>v3.2 · 23 Dec 2026</small></div></div><button class="btn danger wide" id="signout" style="margin-top:8px">Sign out this device</button></div>', 'fade');
     if (!h) return;
     const saveQuick = async list => { try { await api('quick', { list }); h.quick = list; draw(h); toast('Saved'); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
     document.querySelectorAll('[data-qrm]').forEach(b => b.onclick = () => saveQuick(h.quick.filter((_, i) => i !== +b.dataset.qrm)));
