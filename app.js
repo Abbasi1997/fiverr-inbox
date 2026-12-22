@@ -25,7 +25,7 @@ function devId() {
 }
 function devName() {
   const ua = navigator.userAgent, m = ua.match(/Android [\d.]+; ([^;)]+)/);
-  return (m ? m[1].trim() : /Windows/.test(ua) ? 'Windows PC' : /Mac/.test(ua) ? 'Mac' : 'Device') + ' · ' + (/Edg\//.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome' : 'Browser');
+  return (m && m[1].trim() !== 'K' ? m[1].trim() : /Android/.test(ua) ? 'Android phone' : /iPhone|iPad/.test(ua) ? 'iPhone' : /Windows/.test(ua) ? 'Windows PC' : /Mac/.test(ua) ? 'Mac' : 'Device') + ' · ' + (/Edg\//.test(ua) ? 'Edge' : /Chrome/.test(ua) ? 'Chrome' : 'Browser');
 }
 async function api(op, data = {}) {
   // text/plain keeps it a "simple" request: Apps Script cannot answer CORS preflights
